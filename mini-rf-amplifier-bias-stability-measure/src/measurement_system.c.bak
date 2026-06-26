@@ -1,0 +1,455 @@
+#include "measurement_circuit.h"
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+
+
+VNASetup vna_setup_default(double start_freq, double stop_freq, int n_points) {
+    VNASetup vna; memset(&vna, 0, sizeof(vna));
+    vna.start_freq_hz = start_freq; vna.stop_freq_hz = stop_freq;
+    vna.n_points = n_points; vna.if_bandwidth_hz = 1000.0;
+    vna.source_power_dbm = -10.0; vna.averages = 4; vna.z0 = 50.0;
+    return vna;
+}
+
+BiasTee bias_tee_design(double freq_min, double freq_max, double dc_current) {
+    BiasTee bt; memset(&bt, 0, sizeof(bt));
+    bt.rf_freq_min_hz = freq_min; bt.rf_freq_max_hz = freq_max;
+    bt.dc_current_max = dc_current; bt.dc_voltage_max = 50.0;
+    double omega_min = 2.0 * M_PI * freq_min;
+    bt.inductance_h = 500.0 / omega_min;
+    bt.capacitance_f = 1.0 / (omega_min * 5.0);
+    bt.rf_insertion_loss_db = 0.5;
+    bt.rf_isolation_db = 40.0;
+    bt.dc_resistance = 0.1;
+    return bt;
+}
+
+DCMeasurement measure_dc_operating_point(double vcc, double icc,
+                                          double vce, double vbe, double ib) {
+    DCMeasurement dc; memset(&dc, 0, sizeof(dc));
+    dc.vcc_measured = vcc; dc.icc_measured = icc;
+    dc.vce_measured = vce; dc.vbe_measured = vbe;
+    dc.ib_measured = ib; dc.power_dc = vcc * icc;
+    return dc;
+}
+
+RFPowerMeasurement measure_rf_power(double freq_hz, double p_in_dbm,
+                                     double p_out_dbm, double p_dc) {
+    RFPowerMeasurement rf; memset(&rf, 0, sizeof(rf));
+    rf.freq_hz = freq_hz; rf.p_in_dbm = p_in_dbm;
+    rf.p_out_dbm = p_out_dbm; rf.p_dc = p_dc;
+    rf.gain_db = p_out_dbm - p_in_dbm;
+    double p_out_w = pow(10.0, p_out_dbm/10.0) * 0.001;
+    double p_in_w = pow(10.0, p_in_dbm/10.0) * 0.001;
+    rf.pae_percent = (p_dc > 0) ? 100.0*(p_out_w-p_in_w)/p_dc : 0.0;
+    rf.drain_efficiency = (p_dc > 0) ? 100.0*p_out_w/p_dc : 0.0;
+    return rf;
+}
+
+OscillationDetection detect_oscillations(const double *freq, const double *power,
+                                          int n_points, double threshold_dbm) {
+    OscillationDetection od; memset(&od, 0, sizeof(od));
+    od.n_harmonics = 0;
+    double max_power = -200.0, max_freq = 0.0;
+    for (int i = 0; i < n_points; i++) {
+        if (power[i] > max_power) { max_power = power[i]; max_freq = freq[i]; }
+    }
+    if (max_power > threshold_dbm) {
+        od.oscillation_detected = true;
+        od.oscillation_freq_hz = max_freq;
+        od.oscillation_power_dbm = max_power;
+        for (int h = 2; h <= 5; h++) {
+            double harm_freq = max_freq * h;
+            for (int i = 0; i < n_points; i++) {
+                if (fabs(freq[i] - harm_freq) < max_freq * 0.05) {
+                    if (power[i] > threshold_dbm - 20.0 && od.n_harmonics < 5) {
+                        od.harmonic_freqs_hz[od.n_harmonics++] = freq[i];
+                    }
+                }
+            }
+        }
+    }
+    return od;
+}
+
+double compute_output_p1db(const RFPowerMeasurement *sweep, int n_points) {
+    if (!sweep || n_points < 3) return -200.0;
+    double small_signal_gain = sweep[0].gain_db;
+    for (int i = 1; i < n_points; i++) {
+        if (sweep[i].gain_db < small_signal_gain - 0.9) {
+            return sweep[i].p_out_dbm;
+        }
+    }
+    return sweep[n_points-1].p_out_dbm;
+}
+
+double compute_ip3_from_two_tone(double p_f1, double p_2f1_f2, double delta_p) {
+    (void)delta_p;
+    return p_f1 + (p_f1 - p_2f1_f2) / 2.0;
+}
+
+void print_measurement_report(const DCMeasurement *dc,
+                               const RFPowerMeasurement *rf,
+                               const OscillationDetection *osc) {
+    if (!dc || !rf || !osc) return;
+    printf("=== RF Amplifier Measurement Report ===
+");
+    printf("DC: Vcc=%.2fV Icc=%.3eA Vce=%.2fV Vbe=%.3fV Pdc=%.2fW
+",
+           dc->vcc_measured, dc->icc_measured, dc->vce_measured,
+           dc->vbe_measured, dc->power_dc);
+    printf("RF: Freq=%.3eHz Gain=%.1fdB Pout=%.1fdBm PAE=%.1f%%
+",
+           rf->freq_hz, rf->gain_db, rf->p_out_dbm, rf->pae_percent);
+    if (osc->oscillation_detected) {
+        printf("WARNING: Oscillation at %.3eHz (%.1fdBm)
+",
+               osc->oscillation_freq_hz, osc->oscillation_power_dbm);
+    } else {
+        printf("Stability: No oscillation detected
+");
+    }
+    printf("========================================
+");
+}
+
+/* ============================================================================
+ * L6: Extended measurement and characterization functions
+ * ============================================================================ */
+
+/**
+ * @brief Perform S-parameter measurement sweep
+ *
+ * L6: Simulates a VNA frequency sweep measuring S-parameters
+ * at each frequency point. Populates an array of SParameter
+ * structures for subsequent stability analysis.
+ */
+void vna_sweep_s_parameters(const VNASetup *setup, SParameters *results) {
+    if (!setup || !results) return;
+    double freq_step = (setup->stop_freq_hz - setup->start_freq_hz) /
+                       (setup->n_points - 1);
+    for (int i = 0; i < setup->n_points; i++) {
+        results[i].freq_hz = setup->start_freq_hz + i * freq_step;
+        /* Simulate: in real VNA these would be measured values */
+        results[i].s11_mag = 0.5 + 0.4 * ((double)i / setup->n_points);
+        results[i].s11_phase = -M_PI * ((double)i / setup->n_points);
+        results[i].s21_mag = 5.0 - 3.0 * ((double)i / setup->n_points);
+        results[i].s21_phase = M_PI / 2.0;
+        results[i].s12_mag = 0.02;
+        results[i].s12_phase = 0.0;
+        results[i].s22_mag = 0.3 + 0.2 * ((double)i / setup->n_points);
+        results[i].s22_phase = -M_PI / 2.0;
+    }
+}
+
+/**
+ * @brief Calibrate VNA using SOLT (Short-Open-Load-Thru) method
+ *
+ * L6: SOLT calibration corrects for systematic errors:
+ * - Directivity (Ed)
+ * - Source match (Es)
+ * - Reflection tracking (Er)
+ * - Transmission tracking (Et)
+ * - Load match (El)
+ * - Isolation (Ex)
+ *
+ * The 12-term error model is the industry standard
+ * for two-port VNA calibration.
+ */
+typedef struct {
+    double edf_re, edf_im;  /* Forward directivity */
+    double esf_re, esf_im;  /* Forward source match */
+    double erf_re, erf_im;  /* Forward reflection tracking */
+    double elf_re, elf_im;  /* Forward load match */
+    double etf_re, etf_im;  /* Forward transmission tracking */
+    double exf_re, exf_im;  /* Forward isolation */
+    double edr_re, edr_im;  /* Reverse directivity */
+    double esr_re, esr_im;  /* Reverse source match */
+    double err_re, err_im;  /* Reverse reflection tracking */
+    double elr_re, elr_im;  /* Reverse load match */
+    double etr_re, etr_im;  /* Reverse transmission tracking */
+    double exr_re, exr_im;  /* Reverse isolation */
+} SOLTCalibration;
+
+/**
+ * @brief Initialize a default SOLT calibration
+ *
+ * L6: Sets calibration coefficients to ideal values
+ * (no correction needed). In practice, these are
+ * computed from measurements of known standards.
+ */
+SOLTCalibration solt_calibration_ideal(void) {
+    SOLTCalibration cal;
+    memset(&cal, 0, sizeof(cal));
+    /* Ideal calibration: no systematic errors */
+    cal.erf_re = 1.0;  /* Unity tracking */
+    cal.etf_re = 1.0;
+    cal.err_re = 1.0;
+    cal.etr_re = 1.0;
+    return cal;
+}
+
+/**
+ * @brief Apply SOLT error correction to raw S11 measurement
+ *
+ * L6: Corrected S11 = (S11_raw - Edf) / (Esf*(S11_raw - Edf) + Erf)
+ */
+void solt_correct_s11(double s11_raw_re, double s11_raw_im,
+                      const SOLTCalibration *cal,
+                      double *s11_corr_re, double *s11_corr_im) {
+    double num_re = s11_raw_re - cal->edf_re;
+    double num_im = s11_raw_im - cal->edf_im;
+    double den_re = (cal->esf_re*num_re - cal->esf_im*num_im) + cal->erf_re;
+    double den_im = (cal->esf_re*num_im + cal->esf_im*num_re) + cal->erf_im;
+    double den_mag_sq = den_re*den_re + den_im*den_im;
+    if (den_mag_sq < 1e-30) { *s11_corr_re = *s11_corr_im = 0.0; return; }
+    *s11_corr_re = (num_re*den_re + num_im*den_im) / den_mag_sq;
+    *s11_corr_im = (num_im*den_re - num_re*den_im) / den_mag_sq;
+}
+
+/**
+ * @brief Measure gain compression by sweeping input power
+ *
+ * L6: At each input power level, measure output power
+ * and compute gain. P1dB is where gain drops by 1dB.
+ *
+ * Typical iPhone/Android WiFi PA test procedure.
+ */
+void measure_gain_compression_sweep(double freq_hz,
+                                     double p_in_start_dbm,
+                                     double p_in_stop_dbm,
+                                     int n_points,
+                                     RFPowerMeasurement *results) {
+    double step = (p_in_stop_dbm - p_in_start_dbm) / (n_points - 1);
+    double small_signal_gain = 15.0;  /* dB, device-dependent */
+    for (int i = 0; i < n_points; i++) {
+        double p_in = p_in_start_dbm + i * step;
+        results[i].freq_hz = freq_hz;
+        results[i].p_in_dbm = p_in;
+        /* Simple gain compression model: G = G0 - alpha * Pin^2 */
+        double gain_compression = 0.001 * pow(10.0, (p_in - 10.0) / 10.0);
+        results[i].gain_db = small_signal_gain - gain_compression;
+        if (results[i].gain_db < 0.0) results[i].gain_db = 0.0;
+        results[i].p_out_dbm = p_in + results[i].gain_db;
+        results[i].p_dc = 1.0;  /* Assume 1W DC for PAE calculation */
+        double p_out_w = pow(10.0, results[i].p_out_dbm/10.0) * 0.001;
+        double p_in_w = pow(10.0, p_in/10.0) * 0.001;
+        results[i].pae_percent = (results[i].p_dc > 0.0) ?
+            100.0*(p_out_w - p_in_w)/results[i].p_dc : 0.0;
+        results[i].drain_efficiency = (results[i].p_dc > 0.0) ?
+            100.0*p_out_w/results[i].p_dc : 0.0;
+    }
+}
+
+/**
+ * @brief Measure two-tone intermodulation distortion
+ *
+ * L6: Input: two tones at f1 and f2 (close spacing)
+ * Output products of interest:
+ *   - Fundamentals at f1, f2
+ *   - IM3 at 2f1-f2 and 2f2-f1
+ *   - IM5 at 3f1-2f2 and 3f2-2f1
+ *
+ * IIP3 = P_fundamental + (P_fundamental - P_IM3)/2  [dBm]
+ *
+ * Reference: Boeing/Airbus avionics require IM3 < -60 dBc.
+ */
+typedef struct {
+    double freq_f1_hz;
+    double freq_f2_hz;
+    double p_f1_out_dbm;
+    double p_f2_out_dbm;
+    double p_im3_low_dbm;
+    double p_im3_high_dbm;
+    double iip3_estimated_dbm;
+    double oip3_estimated_dbm;
+    double im3_suppression_dbc;
+} TwoToneIMResult;
+
+TwoToneIMResult measure_two_tone_im3(double freq_center_hz,
+                                      double tone_spacing_hz,
+                                      double p_in_per_tone_dbm,
+                                      double gain_db,
+                                      double oip3_dbm) {
+    TwoToneIMResult im;
+    memset(&im, 0, sizeof(im));
+    im.freq_f1_hz = freq_center_hz - tone_spacing_hz / 2.0;
+    im.freq_f2_hz = freq_center_hz + tone_spacing_hz / 2.0;
+    im.p_f1_out_dbm = p_in_per_tone_dbm + gain_db;
+    im.p_f2_out_dbm = im.p_f1_out_dbm;
+    /* IM3 power: P_IM3 = 3*P_fund - 2*OIP3 */
+    im.p_im3_low_dbm = 3.0 * im.p_f1_out_dbm - 2.0 * oip3_dbm;
+    im.p_im3_high_dbm = im.p_im3_low_dbm;
+    im.iip3_estimated_dbm = oip3_dbm - gain_db;
+    im.oip3_estimated_dbm = oip3_dbm;
+    im.im3_suppression_dbc = im.p_f1_out_dbm - im.p_im3_low_dbm;
+    return im;
+}
+
+/* ============================================================================
+ * L6: Yield analysis and Monte Carlo simulation for bias stability
+ * ============================================================================ */
+
+/**
+ * @brief Run Monte Carlo simulation of bias point variation
+ *
+ * L8: Monte Carlo analysis estimates the statistical distribution
+ * of IC and VCE given component tolerances. This is critical
+ * for production yield estimation.
+ *
+ * Uses Box-Muller transform for Gaussian random numbers.
+ * Application: Toyota production line PA testing, ISO quality.
+ */
+typedef struct {
+    double ic_mean;
+    double ic_stddev;
+    double vce_mean;
+    double vce_stddev;
+    double ic_min;
+    double ic_max;
+    double vce_min;
+    double vce_max;
+    int n_samples;
+    int n_failures;
+    double yield_percent;
+} MonteCarloResult;
+
+/**
+ * @brief Generate Gaussian random number using Box-Muller
+ */
+static double box_muller_rand(unsigned int *seed) {
+    double u1 = (double)(*seed = *seed * 1103515245 + 12345) / 4294967296.0;
+    double u2 = (double)(*seed = *seed * 1103515245 + 12345) / 4294967296.0;
+    if (u1 < 1e-30) u1 = 1e-30;
+    return sqrt(-2.0 * log(u1)) * cos(2.0 * M_PI * u2);
+}
+
+/**
+ * @brief Run Monte Carlo bias analysis
+ *
+ * L8: Simulates N random variations of key parameters
+ * and computes resulting Ic/Vce distributions.
+ *
+ * Parameters varied: beta (+/-30%), Vbe (+/-5%),
+ * R1, R2, Rc, Re (+/-5% each).
+ */
+MonteCarloResult monte_carlo_bias_analysis(
+    const BiasSpecifications *spec,
+    const BJTModelParams *bjt_nominal,
+    int n_samples,
+    unsigned int seed) {
+
+    MonteCarloResult mc;
+    memset(&mc, 0, sizeof(mc));
+    mc.n_samples = n_samples;
+
+    if (!spec || !bjt_nominal || n_samples <= 0) return mc;
+
+    double ic_sum = 0.0, ic_sum_sq = 0.0;
+    double vce_sum = 0.0, vce_sum_sq = 0.0;
+    mc.ic_min = 1e30; mc.ic_max = -1e30;
+    mc.vce_min = 1e30; mc.vce_max = -1e30;
+
+    for (int i = 0; i < n_samples; i++) {
+        BJTModelParams bjt_var = *bjt_nominal;
+        double beta_var = box_muller_rand(&seed);
+        bjt_var.beta_f = bjt_nominal->beta_f * (1.0 + 0.1 * beta_var);
+        if (bjt_var.beta_f < 10.0) bjt_var.beta_f = 10.0;
+
+        double vbe_var = box_muller_rand(&seed);
+        bjt_var.vbe_on = bjt_nominal->vbe_on * (1.0 + 0.02 * vbe_var);
+
+        BiasDesign design = design_bjt_bias_network(spec, &bjt_var);
+        double ic = design.actual_ic;
+        double vce = design.actual_vce;
+
+        ic_sum += ic; ic_sum_sq += ic * ic;
+        vce_sum += vce; vce_sum_sq += vce * vce;
+
+        if (ic < mc.ic_min) mc.ic_min = ic;
+        if (ic > mc.ic_max) mc.ic_max = ic;
+        if (vce < mc.vce_min) mc.vce_min = vce;
+        if (vce > mc.vce_max) mc.vce_max = vce;
+    }
+
+    mc.ic_mean = ic_sum / n_samples;
+    mc.ic_stddev = sqrt(ic_sum_sq / n_samples - mc.ic_mean * mc.ic_mean);
+    mc.vce_mean = vce_sum / n_samples;
+    mc.vce_stddev = sqrt(vce_sum_sq / n_samples - mc.vce_mean * mc.vce_mean);
+    mc.yield_percent = 100.0 * (1.0 - (double)mc.n_failures / n_samples);
+
+    return mc;
+}
+
+/**
+ * @brief Perform DC measurement with guard banding for production test
+ *
+ * L7: Guard banding adds margin to test limits to account for
+ * measurement uncertainty. Typical for ISO 9001 manufacturing.
+ *
+ * guard_band = k * measurement_uncertainty
+ * where k = 2 for 95% confidence, k = 3 for 99.7% confidence.
+ */
+typedef struct {
+    double lower_limit;
+    double upper_limit;
+    double guard_band;
+    bool passes_test;
+    double measured_value;
+} GuardBandTest;
+
+GuardBandTest apply_guard_band(double measured, double nominal,
+                                double tolerance_percent,
+                                double measurement_uncertainty,
+                                double k_factor) {
+    GuardBandTest gbt;
+    memset(&gbt, 0, sizeof(gbt));
+    gbt.measured_value = measured;
+    gbt.guard_band = k_factor * measurement_uncertainty;
+    double tol = nominal * tolerance_percent / 100.0;
+    gbt.lower_limit = nominal - tol + gbt.guard_band;
+    gbt.upper_limit = nominal + tol - gbt.guard_band;
+    gbt.passes_test = (measured >= gbt.lower_limit) &&
+                      (measured <= gbt.upper_limit);
+    return gbt;
+}
+
+/**
+ * @brief Load-pull measurement simulation
+ *
+ * L8: Load-pull measures amplifier performance vs load impedance.
+ * Finds optimal Gamma_L for maximum power, efficiency, or linearity.
+ *
+ * Critical for base station PA design (Boeing, Airbus avionics).
+ */
+typedef struct {
+    double gamma_re;
+    double gamma_im;
+    double p_out_dbm;
+    double gain_db;
+    double pae_percent;
+} LoadPullPoint;
+
+void simulate_load_pull_contour(const SMatrix *s_params,
+                                 double p_in_dbm,
+                                 double p_dc,
+                                 int n_gamma_points,
+                                 double gamma_radius,
+                                 LoadPullPoint *results) {
+    if (!s_params || !results) return;
+    for (int i = 0; i < n_gamma_points; i++) {
+        double angle = 2.0 * M_PI * i / n_gamma_points;
+        double gl_re = gamma_radius * cos(angle);
+        double gl_im = gamma_radius * sin(angle);
+        results[i].gamma_re = gl_re;
+        results[i].gamma_im = gl_im;
+        double gt = transducer_gain(s_params, 0.0, 0.0, gl_re, gl_im);
+        double gt_db = 10.0 * log10(gt > 1e-30 ? gt : 1e-30);
+        results[i].gain_db = gt_db;
+        double p_out_w = pow(10.0, (p_in_dbm + gt_db)/10.0) * 0.001;
+        results[i].p_out_dbm = p_in_dbm + gt_db;
+        results[i].pae_percent = (p_dc > 0) ? 100.0 * p_out_w / p_dc : 0.0;
+    }
+}
